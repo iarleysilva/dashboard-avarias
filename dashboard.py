@@ -1,122 +1,173 @@
 import streamlit as st
+import gspread
+from oauth2client.service_account import ServiceAccountCredentials
 import pandas as pd
-from utils import carregar_e_processar_dados # Importando nossa função central
+import json
 
-st.set_page_config(layout="wide", page_title="Resumo Geral de Avarias")
+# --- Configurações da Página e Nomes ---
+st.set_page_config(layout="wide")
+NOME_ARQUIVO_CREDENCIAL = "credentials.json"
+URL_PLANILHA = "https://docs.google.com/spreadsheets/d/1hEcsBT5GdyUm5RIHkfPA1cY-5hFqeJf_pmL6rgw-TH4/edit"
+NOME_DA_ABA = "banco_de_dados"
 
-# --- FUNÇÃO DE VERIFICAÇÃO DE SENHA ---
+# --- Função de Verificação de Senha ---
 def check_password():
-    """Retorna True se o usuário inseriu a senha correta."""
-
+    # (A função de senha continua a mesma)
     def password_entered():
-        """Checa se a senha digitada pelo usuário é a correta."""
-        # A senha é comparada com o que está configurado nos "Secrets" do Streamlit
         if st.session_state["password"] == st.secrets["password"]:
             st.session_state["password_correct"] = True
-            del st.session_state["password"]  # Não manter a senha em memória
+            del st.session_state["password"]
         else:
             st.session_state["password_correct"] = False
 
     if "password_correct" not in st.session_state:
-        # Primeiro login da sessão, mostrar campo de senha.
-        st.text_input(
-            "Digite a senha para acessar o painel:", type="password", on_change=password_entered, key="password"
-        )
+        st.text_input("Digite a senha para acessar o painel:", type="password", on_change=password_entered, key="password")
         st.markdown("---")
         return False
     elif not st.session_state["password_correct"]:
-        # Senha incorreta, mostrar campo e mensagem de erro.
-        st.text_input(
-            "Digite a senha para acessar o painel:", type="password", on_change=password_entered, key="password"
-        )
+        st.text_input("Digite a senha para acessar o painel:", type="password", on_change=password_entered, key="password")
         st.error("😕 Senha incorreta. Tente novamente.")
         st.markdown("---")
         return False
     else:
-        # Senha correta, o app pode continuar.
         return True
+
+# --- Função Principal de Carga e Processamento ---
+@st.cache_data(ttl=300)
+def carregar_e_processar_dados():
+    # Conexão
+    scope = ["https://spreadsheets.google.com/feeds", 'https://www.googleapis.com/auth/spreadsheets',
+             "https://www.googleapis.com/auth/drive.file", "https://www.googleapis.com/auth/drive"]
+    if 'google_credentials_json' in st.secrets:
+        creds_dict = json.loads(st.secrets['google_credentials_json'])
+        creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
+    else:
+        creds = ServiceAccountCredentials.from_json_keyfile_name(NOME_ARQUIVO_CREDENCIAL, scope)
+    client = gspread.authorize(creds)
+    planilha = client.open_by_url(URL_PLANILHA)
+    df = pd.DataFrame(planilha.worksheet(NOME_DA_ABA).get_all_records())
+
+    # LIMPEZA E PREPARAÇÃO 100% ALINHADA COM SEU ÚLTIMO LOG
+    df.columns = df.columns.str.strip()
+    colunas_numericas = [
+        'PLTs_Inspeção', 'CXs_Inspeção', 'M2_Inspeção', 'QB_PLTS_Sep', 'QB_CXs_Sep',
+        'QB_PLT_RECEBIMENTO', 'QB_CXS_RECEBIMETNO', # <--- Corrigido para bater com o nome da sua coluna (com o 'T')
+        'M2_CXS', 'M2_PLT'
+    ]
+    for col in colunas_numericas:
+        if col in df.columns: df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
+
+    for col in ['AÇÃO', 'TURNO', 'CD_LOG', 'ORIGEM', 'LINHA', 'ITEM', 'Motivo_Sep', 'Motivo_Rec']:
+        if col in df.columns: df[col] = df[col].astype(str)
+
+    df['ORIGEM'] = df['ORIGEM'].replace({'PBG/SA': 'PBG', 'Outsourcing': 'OUT'})
+    
+    # Adicionando a coluna de Período do Processo que estava faltando
+    if 'DATA_PRODUÇÃO' in df.columns:
+        df['DATA_PRODUÇÃO'] = pd.to_datetime(df['DATA_PRODUÇÃO'], dayfirst=True, errors='coerce')
+        data_corte = pd.to_datetime('2025-09-09', dayfirst=True)
+        df['Período_Processo'] = 'Antes de 09/09'
+        df.loc[df['DATA_PRODUÇÃO'] >= data_corte, 'Período_Processo'] = 'Após 09/09'
+    else:
+        df['Período_Processo'] = 'N/A'
+
+
+    return df
+
+# --- Função para calcular e exibir um painel ---
+def exibir_painel(titulo, df_painel, tipo_unidade, fase):
+    # (Esta função já estava correta, sem alterações)
+    st.markdown(f"#### {titulo}")
+    
+    if tipo_unidade == 'PLT':
+        col_total = 'PLTs_Inspeção'
+        col_quebra = 'QB_PLTS_Sep' if fase == 'Separação' else 'QB_PLT_RECEBIMENTO'
+        unidade_str = "PLTs"
+    else: # Caixas
+        col_total = 'CXs_Inspeção'
+        col_quebra = 'QB_CXs_Sep' if fase == 'Separação' else 'QB_CXS_RECEBIMETNO'
+        unidade_str = "CXs"
+    
+    # ... (Cálculos e criação da tabela com Pandas Styler)
+    total_geral = df_painel[col_total].sum()
+    avariados_geral = df_painel[col_quebra].sum()
+    perc_geral = (avariados_geral / total_geral * 100) if total_geral > 0 else 0
+    total_l96 = df_painel[df_painel['LINHA'] == '96'][col_total].sum()
+    avariados_l96 = df_painel[df_painel['LINHA'] == '96'][col_quebra].sum()
+    perc_l96 = (avariados_l96 / total_l96 * 100) if total_l96 > 0 else 0
+    total_l101 = df_painel[df_painel['LINHA'] == '101'][col_total].sum()
+    avariados_l101 = df_painel[df_painel['LINHA'] == '101'][col_quebra].sum()
+    perc_l101 = (avariados_l101 / total_l101 * 100) if total_l101 > 0 else 0
+    total_pbg = df_painel[df_painel['ORIGEM'] == 'PBG'][col_total].sum()
+    avariados_pbg = df_painel[df_painel['ORIGEM'] == 'PBG'][col_quebra].sum()
+    perc_pbg = (avariados_pbg / total_pbg * 100) if total_pbg > 0 else 0
+    total_out = df_painel[df_painel['ORIGEM'] == 'OUT'][col_total].sum()
+    avariados_out = df_painel[df_painel['ORIGEM'] == 'OUT'][col_quebra].sum()
+    perc_out = (avariados_out / total_out * 100) if total_out > 0 else 0
+    table_data = [
+        {"Métrica": "Total", "Inspecionados": total_geral, "Avariados": avariados_geral, "%": perc_geral},
+        {"Métrica": "Linha 96", "Inspecionados": total_l96, "Avariados": avariados_l96, "%": perc_l96},
+        {"Métrica": "Linha 101", "Inspecionados": total_l101, "Avariados": avariados_l101, "%": perc_l101},
+        {"Métrica": f"{unidade_str}_PBG", "Inspecionados": total_pbg, "Avariados": avariados_pbg, "%": perc_pbg},
+        {"Métrica": f"{unidade_str}_OUT", "Inspecionados": total_out, "Avariados": avariados_out, "%": perc_out},
+    ]
+    results_df = pd.DataFrame(table_data)
+    col_insp_nome = f'{unidade_str}_Inspecionados'
+    col_avar_nome = f'{unidade_str}_Avariados'
+    results_df.rename(columns={'Inspecionados': col_insp_nome, 'Avariados': col_avar_nome}, inplace=True)
+    styler = results_df.style.format({col_insp_nome: '{:d}', col_avar_nome: '{:d}', '%': '{:.2f}%'})
+    styler = styler.set_properties(**{'font-weight': 'bold'}, subset=[col_insp_nome, col_avar_nome, '%'])
+    st.dataframe(styler, hide_index=True, use_container_width=True)
+
 
 # --- INÍCIO DA APLICAÇÃO (PROTEGIDO POR SENHA) ---
 if check_password():
-    # Se a senha estiver correta, todo o código do dashboard abaixo será executado.
-    
-    st.title("📊 Painel de Análise de Avarias")
-    
+    st.title("Painel de Inspeção 120 x 120 Portobello")
+
     df_final = carregar_e_processar_dados()
     
     if df_final.empty:
-        st.error("Não foi possível carregar ou processar os dados.")
+        st.error("Não foi possível carregar os dados.")
         st.stop()
-    
+
     # --- Barra Lateral com os Filtros ---
     st.sidebar.header("Filtros da Análise")
-    st.sidebar.subheader("Filtros de Produção")
-    opcoes_periodo = df_final['Período_Processo'].unique() if 'Período_Processo' in df_final.columns else []
-    opcoes_origem = df_final['ORIGEM'].dropna().unique() if 'ORIGEM' in df_final.columns else []
-    opcoes_linha = df_final['LINHA'].dropna().unique() if 'LINHA' in df_final.columns else []
-    periodo_selecionado = st.sidebar.multiselect("Período do Processo:", options=opcoes_periodo, default=opcoes_periodo)
-    origem_selecionada = st.sidebar.multiselect("Origem do Produto:", options=opcoes_origem, default=opcoes_origem)
-    linha_selecionada = st.sidebar.multiselect("Linha de Produção:", options=opcoes_linha, default=opcoes_linha)
-    st.sidebar.subheader("Filtros da Operação")
     acao_selecionada = st.sidebar.multiselect("Ação:", options=df_final['AÇÃO'].unique(), default=df_final['AÇÃO'].unique())
-    cd_selecionado = st.sidebar.multiselect("CD:", options=df_final['CD_LOG'].unique(), default=df_final['CD_LOG'].unique())
     turno_selecionado = st.sidebar.multiselect("Turno:", options=df_final['TURNO'].unique(), default=df_final['TURNO'].unique())
     
-    # --- Filtrando o DataFrame com base na seleção ---
-    # (A lógica de filtro e exibição continua a mesma)
     df_filtrado = df_final[
-        df_final['Período_Processo'].isin(periodo_selecionado) &
         df_final['AÇÃO'].isin(acao_selecionada) & 
-        df_final['CD_LOG'].isin(cd_selecionado) &
         df_final['TURNO'].isin(turno_selecionado)
     ]
-    if len(opcoes_origem) > 0: df_filtrado = df_filtrado[df_filtrado['ORIGEM'].isin(origem_selecionada)]
-    if len(opcoes_linha) > 0: df_filtrado = df_filtrado[df_filtrado['LINHA'].isin(linha_selecionada)]
-    
+
     if df_filtrado.empty:
         st.warning("Nenhum dado encontrado para os filtros selecionados.")
         st.stop()
-    
-    # --- O restante do seu código para calcular e exibir os painéis ---
-    # ... (Cálculos de totais, quebras, porcentagens)
-    # ... (Exibição dos painéis com st.columns e a função exibir_painel)
-    # Copiei a última versão funcional abaixo para garantir
-    
-    # Cálculos
-    total_plts = df_filtrado['PLTS_TOTAL'].sum()
-    total_cxs = df_filtrado['CXS_TOTAL'].sum()
-    df_inspecoes_unicas = df_filtrado.drop_duplicates(subset=['PERCURSO'])
-    quebras_plts_inicial = df_inspecoes_unicas['QB_PLTS_Sep'].sum()
-    quebras_cxs_inicial = df_inspecoes_unicas['QB_CXs_Sep'].sum()
-    quebras_plts_receb = df_inspecoes_unicas['QB_PLT_RECEBIMENTO'].sum()
-    quebras_cxs_receb = df_inspecoes_unicas['QB_CXS_RECEBIMETNO'].sum()
-    perc_plts_inicial = (quebras_plts_inicial / total_plts * 100) if total_plts > 0 else 0
-    perc_cxs_inicial = (quebras_cxs_inicial / total_cxs * 100) if total_cxs > 0 else 0
-    perc_plts_receb = (quebras_plts_receb / total_plts * 100) if total_plts > 0 else 0
-    perc_cxs_receb = (quebras_cxs_receb / total_cxs * 100) if total_cxs > 0 else 0
 
-    st.header("Resumo da Operação (Com base nos filtros)")
+    tipo_analise = st.radio("Selecione a unidade de análise:", ('Pallets (PLTs)', 'Caixas (CXs)'), horizontal=True)
+    unidade = 'PLT' if tipo_analise == 'Pallets (PLTs)' else 'CX'
     st.markdown("---")
-    st.subheader("1. FASE INICIAL (Inspeção na Origem)")
-    col1, col2, _ = st.columns([2, 2, 1])
-    col1.markdown("**Análise de Pallets (PLTs)**")
-    col1.metric("Total de Pallets na Operação", f"{int(total_plts)}")
-    col1.metric("Avarias Encontradas", f"{int(quebras_plts_inicial)}")
-    col1.metric("% de Avaria", f"{perc_plts_inicial:.2f}%")
-    col2.markdown("**Análise de Caixas (CXs)**")
-    col2.metric("Total de Caixas na Operação", f"{int(total_cxs)}")
-    col2.metric("Avarias Encontradas", f"{int(quebras_cxs_inicial)}")
-    col2.metric("% de Avaria", f"{perc_cxs_inicial:.2f}%")
+
+    df_separacao = df_filtrado
+    df_cds = df_filtrado[df_filtrado['CD_LOG'] == 'CDS']
+    df_cdr = df_filtrado[df_filtrado['CD_LOG'] == 'CDR']
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        exibir_painel("Separação Interna", df_separacao, unidade, "Separação")
+    with col2:
+        if not df_cds.empty:
+            exibir_painel("Recebimento CDS", df_cds, unidade, "Recebimento")
+        else:
+            st.markdown("#### Recebimento CDS")
+            st.info("Nenhum dado para o CD 'CDS' na seleção atual.")
+    with col3:
+        if not df_cdr.empty:
+            exibir_painel("Recebimento CDR", df_cdr, unidade, "Recebimento")
+        else:
+            st.markdown("#### Recebimento CDR")
+            st.info("Nenhum dado para o CD 'CDR' na seleção atual.")
+            
     st.markdown("---")
-    st.subheader("2. FASE DE RECEBIMENTO (Inspeção no Destino)")
-    col4, col5, _ = st.columns([2, 2, 1])
-    col4.markdown("**Análise de Pallets (PLTs)**")
-    col4.metric("Total de Pallets na Operação", f"{int(total_plts)}")
-    col4.metric("Avarias Encontradas", f"{int(quebras_plts_receb)}")
-    col4.metric("% de Avaria", f"{perc_plts_receb:.2f}%")
-    col5.markdown("**Análise de Caixas (CXs)**")
-    col5.metric("Total de Caixas na Operação", f"{int(total_cxs)}")
-    col5.metric("Avarias Encontradas", f"{int(quebras_cxs_receb)}")
-    col5.metric("% de Avaria", f"{perc_cxs_receb:.2f}%")
-    with st.expander("Ver dados detalhados da seleção (nível do item)"):
+    with st.expander("Ver dados detalhados da seleção"):
         st.dataframe(df_filtrado)
